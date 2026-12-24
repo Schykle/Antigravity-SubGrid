@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SubGrid for Reddit</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="icons/icon32.png" />
+    <link rel="stylesheet" href="grid.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <img src="icons/icon48.png" alt="" class="brand-logo" width="32" height="32" />
+            <div class="brand-text">
+              <h1>SubGrid</h1>
+              <p id="summary-subtitle" class="subtitle">Loading your Reddit subscriptions…</p>
+            </div>
+          </div>
+
+          <div class="topbar-actions">
+            <a
+              id="account-pill"
+              class="account-pill hidden"
+              href="https://www.reddit.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open your Reddit profile"
+            >
+              <span id="account-avatar" class="account-avatar" aria-hidden="true"></span>
+              <span id="account-name" class="account-name"></span>
+            </a>
+
+            <button
+              id="refresh-btn"
+              class="icon-btn"
+              type="button"
+              title="Refresh subscriptions from Reddit"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>Refresh</span>
+            </button>
+
+            <button
+              id="theme-btn"
+              class="icon-btn icon-only"
+              type="button"
+              title="Toggle light/dark theme"
+              aria-label="Toggle light or dark theme"
+            >
+              <svg id="theme-icon-sun" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <svg id="theme-icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <section id="controls-bar" class="controls-bar hidden" aria-label="Filter and sort controls">
+        <div class="controls-inner">
+          <div class="filter-tabs" role="tablist" aria-label="Filter by type">
+            <button class="filter-tab active" type="button" role="tab" aria-selected="true" data-filter="all">
+              All <span id="count-all" class="tab-count">0</span>
+            </button>
+            <button class="filter-tab" type="button" role="tab" aria-selected="false" data-filter="subreddit">
+              Subreddits <span id="count-subreddits" class="tab-count">0</span>
+            </button>
+            <button class="filter-tab" type="button" role="tab" aria-selected="false" data-filter="user">
+              Users <span id="count-users" class="tab-count">0</span>
+            </button>
+          </div>
+
+          <div class="controls-right">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input
+                id="search-input"
+                type="search"
+                placeholder="Search r/ or u/…  (/)"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Search subreddits and users"
+              />
+              <button id="search-clear" class="search-clear hidden" type="button" aria-label="Clear search">
+                &times;
+              </button>
+            </div>
+
+            <label class="nsfw-toggle hidden" id="nsfw-toggle-wrap">
+              <input type="checkbox" id="hide-nsfw-checkbox" />
+              <span>Hide 18+</span>
+            </label>
+
+            <select id="sort-select" class="sort-select" aria-label="Sort order">
+              <option value="name-asc">Name (A → Z)</option>
+              <option value="name-desc">Name (Z → A)</option>
+              <option value="members-desc">Members (High → Low)</option>
+              <option value="members-asc">Members (Low → High)</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <main class="main-content">
+        <div id="loading-banner" class="loading-banner hidden" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="loading-text">Fetching your communities and followed users…</span>
+        </div>
+
+        <section id="state-panel" class="state-panel hidden" aria-live="polite">
+          <div class="state-card">
+            <div id="state-icon" class="state-icon" aria-hidden="true"></div>
+            <h2 id="state-title"></h2>
+            <p id="state-message"></p>
+            <div id="state-actions" class="state-actions"></div>
+          </div>
+        </section>
+
+        <section id="skeleton-grid" class="sub-grid" aria-hidden="true"></section>
+
+        <section id="sub-grid" class="sub-grid hidden" aria-label="Joined subreddits and followed users"></section>
+      </main>
+    </div>
+
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <script type="module" src="grid.js"></script>
+  </body>
+</html>
