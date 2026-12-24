@@ -1,12 +1,26 @@
+import { ensureRedditHeaderRules } from "./dnr-rules.js";
+import {
+  filterAndSortItems,
+  formatMembers,
+  getMonogram,
+  hexToSoftRgba,
+  isEditableTarget,
+  normalizeSavedTheme
+} from "./grid-utils.js";
 import {
   RedditAuthError,
   fetchAllSubscriptions,
   fetchSession,
   fetchUserAvatarFallback,
+  isSafeRedditUrl,
   setSubscription
 } from "./reddit-api.js";
 
 const STORAGE_THEME_KEY = "subgrid_theme";
+const FALLBACK_REDDIT_URL = "https://www.reddit.com/";
+const RENDER_BATCH_THRESHOLD = 60;
+const RENDER_BATCH_SIZE = 40;
+const MAX_AVATAR_ENRICHMENTS = 60;
 
 const state = {
   items: [],
@@ -18,11 +32,14 @@ const state = {
   sort: "name-asc",
   hideNsfw: false,
   isLoading: false,
+  loadGeneration: 0,
+  renderToken: 0,
   abortController: null,
   pendingFullnames: new Set()
 };
 
 const els = {
+  topbar: document.querySelector(".topbar"),
   summarySubtitle: document.getElementById("summary-subtitle"),
   accountPill: document.getElementById("account-pill"),
   accountAvatar: document.getElementById("account-avatar"),
@@ -53,45 +70,55 @@ const els = {
   toastRegion: document.getElementById("toast-region")
 };
 
+function safeRedditHref(url) {
+  return isSafeRedditUrl(url) ? url : FALLBACK_REDDIT_URL;
+}
+
 /* ---------- Theme ---------- */
 
 async function readSavedTheme() {
   try {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       const result = await chrome.storage.local.get(STORAGE_THEME_KEY);
-      return result[STORAGE_THEME_KEY] || null;
+      return normalizeSavedTheme(result[STORAGE_THEME_KEY]);
     }
   } catch {
     // Fallback to localStorage below
   }
   try {
-    return localStorage.getItem(STORAGE_THEME_KEY);
+    return normalizeSavedTheme(localStorage.getItem(STORAGE_THEME_KEY));
   } catch {
     return null;
   }
 }
 
 async function saveTheme(theme) {
+  const valid = normalizeSavedTheme(theme);
+  if (!valid) return;
   try {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
-      await chrome.storage.local.set({ [STORAGE_THEME_KEY]: theme });
+      await chrome.storage.local.set({ [STORAGE_THEME_KEY]: valid });
       return;
     }
   } catch {
     // Fallback below
   }
   try {
-    localStorage.setItem(STORAGE_THEME_KEY, theme);
+    localStorage.setItem(STORAGE_THEME_KEY, valid);
   } catch {
     // Ignore storage errors
   }
 }
 
 function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  const isLight = theme === "light";
+  const resolved = normalizeSavedTheme(theme) || "dark";
+  document.documentElement.dataset.theme = resolved;
+  const isLight = resolved === "light";
   els.themeIconSun.classList.toggle("hidden", isLight);
   els.themeIconMoon.classList.toggle("hidden", !isLight);
+  const label = isLight ? "Switch to dark theme" : "Switch to light theme";
+  els.themeBtn.setAttribute("aria-label", label);
+  els.themeBtn.title = label;
 }
 
 async function initTheme() {
@@ -101,50 +128,25 @@ async function initTheme() {
   applyTheme(preferred);
 }
 
-/* ---------- Formatting Helpers ---------- */
+/* ---------- Sticky Header Height Sync ---------- */
 
-function formatMembers(count, kind) {
-  if (typeof count !== "number" || count < 0) {
-    return kind === "user" ? "Followed user" : "Community";
+function syncTopbarHeight() {
+  if (!els.topbar) return;
+  const height = Math.round(els.topbar.getBoundingClientRect().height);
+  if (height > 0) {
+    document.documentElement.style.setProperty("--topbar-height", `${height}px`);
   }
-  if (kind === "user" && count === 0) {
-    return "Followed user";
-  }
-
-  let formatted;
-  if (count >= 1_000_000) {
-    formatted = `${(count / 1_000_000).toFixed(count >= 10_000_000 ? 0 : 1)}M`;
-  } else if (count >= 1_000) {
-    formatted = `${(count / 1_000).toFixed(count >= 100_000 ? 0 : 1)}K`;
-  } else {
-    formatted = String(count);
-  }
-
-  return kind === "user"
-    ? `${formatted} ${count === 1 ? "follower" : "followers"}`
-    : `${formatted} ${count === 1 ? "member" : "members"}`;
 }
 
-function getMonogram(name) {
-  const cleaned = String(name || "?").replace(/[^a-zA-Z0-9]/g, "");
-  if (!cleaned) return "?";
-  return cleaned.slice(0, 2).toUpperCase();
+function observeTopbarHeight() {
+  syncTopbarHeight();
+  if (els.topbar && typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => syncTopbarHeight());
+    observer.observe(els.topbar);
+  }
 }
 
-function hexToSoftRgba(hex, alpha = 0.26) {
-  const clean = String(hex || "#ff4500").replace("#", "");
-  const full =
-    clean.length === 3
-      ? clean
-          .split("")
-          .map((c) => c + c)
-          .join("")
-      : clean.padEnd(6, "0");
-  const r = parseInt(full.slice(0, 2), 16) || 255;
-  const g = parseInt(full.slice(2, 4), 16) || 69;
-  const b = parseInt(full.slice(4, 6), 16) || 0;
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
+/* ---------- SVG Helpers ---------- */
 
 function createSvgIcon(paths, size = 14) {
   const svgNS = "http://www.w3.org/2000/svg";
@@ -189,16 +191,30 @@ function unsubIcon() {
 function showToast({ message, actionLabel, onAction, isError = false, durationMs = 7000 }) {
   const toast = document.createElement("div");
   toast.className = `toast${isError ? " is-error" : ""}`;
+  toast.setAttribute("role", isError ? "alert" : "status");
+  toast.setAttribute("aria-live", isError ? "assertive" : "polite");
 
   const msgEl = document.createElement("span");
   msgEl.textContent = message;
   toast.appendChild(msgEl);
 
   let timerId = null;
+  let dismissed = false;
+  const clearTimer = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
   const dismiss = () => {
-    if (timerId) clearTimeout(timerId);
+    if (dismissed) return;
+    dismissed = true;
+    clearTimer();
     toast.remove();
   };
+
+  const actionsWrap = document.createElement("div");
+  actionsWrap.className = "toast-actions";
 
   if (actionLabel && typeof onAction === "function") {
     const btn = document.createElement("button");
@@ -206,6 +222,8 @@ function showToast({ message, actionLabel, onAction, isError = false, durationMs
     btn.className = "toast-action";
     btn.textContent = actionLabel;
     btn.addEventListener("click", async () => {
+      // Stop auto-dismiss immediately so the toast stays visible while Undo runs.
+      clearTimer();
       btn.disabled = true;
       btn.textContent = "Working…";
       try {
@@ -214,9 +232,18 @@ function showToast({ message, actionLabel, onAction, isError = false, durationMs
         dismiss();
       }
     });
-    toast.appendChild(btn);
+    actionsWrap.appendChild(btn);
   }
 
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close";
+  closeBtn.setAttribute("aria-label", "Dismiss notification");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", dismiss);
+  actionsWrap.appendChild(closeBtn);
+
+  toast.appendChild(actionsWrap);
   els.toastRegion.appendChild(toast);
   timerId = setTimeout(dismiss, durationMs);
 }
@@ -243,7 +270,7 @@ function showStatePanel({ iconText, title, message, actions = [] }) {
     let node;
     if (act.href) {
       node = document.createElement("a");
-      node.href = act.href;
+      node.href = safeRedditHref(act.href);
       node.target = "_blank";
       node.rel = "noopener noreferrer";
     } else {
@@ -274,7 +301,7 @@ function renderAccount(user) {
     return;
   }
 
-  els.accountPill.href = user.profileUrl;
+  els.accountPill.href = safeRedditHref(user.profileUrl);
   els.accountName.textContent = user.prefixedName;
   els.accountAvatar.replaceChildren();
 
@@ -282,6 +309,7 @@ function renderAccount(user) {
     const img = document.createElement("img");
     img.src = user.iconUrl;
     img.alt = "";
+    img.referrerPolicy = "no-referrer";
     img.addEventListener("error", () => {
       els.accountAvatar.textContent = getMonogram(user.name);
     });
@@ -296,37 +324,12 @@ function renderAccount(user) {
 /* ---------- Filtering, Sorting & Counts ---------- */
 
 function getFilteredSortedItems() {
-  const query = state.search.trim().toLowerCase();
-
-  const filtered = state.items.filter((item) => {
-    if (state.filter !== "all" && item.kind !== state.filter) return false;
-    if (state.hideNsfw && item.over18) return false;
-    if (!query) return true;
-
-    return (
-      item.prefixedName.toLowerCase().includes(query) ||
-      item.name.toLowerCase().includes(query) ||
-      item.title.toLowerCase().includes(query) ||
-      item.description.toLowerCase().includes(query)
-    );
+  return filterAndSortItems(state.items, {
+    filter: state.filter,
+    search: state.search,
+    sort: state.sort,
+    hideNsfw: state.hideNsfw
   });
-
-  filtered.sort((a, b) => {
-    switch (state.sort) {
-      case "name-desc":
-        return b.name.localeCompare(a.name, undefined, { sensitivity: "base" });
-      case "members-desc":
-        return (b.subscribers ?? -1) - (a.subscribers ?? -1) || a.name.localeCompare(b.name);
-      case "members-asc":
-        return (a.subscribers ?? Number.MAX_SAFE_INTEGER) - (b.subscribers ?? Number.MAX_SAFE_INTEGER) ||
-          a.name.localeCompare(b.name);
-      case "name-asc":
-      default:
-        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-    }
-  });
-
-  return filtered;
 }
 
 function updateCountsAndSummary() {
@@ -346,6 +349,11 @@ function updateCountsAndSummary() {
   els.countUsers.textContent = String(users);
   els.nsfwToggleWrap.classList.toggle("hidden", !hasNsfw);
 
+  if (!hasNsfw && state.hideNsfw) {
+    state.hideNsfw = false;
+    els.hideNsfwCheckbox.checked = false;
+  }
+
   const subWord = subreddits === 1 ? "subreddit" : "subreddits";
   const userWord = users === 1 ? "user" : "users";
   els.summarySubtitle.textContent = `${total} total · ${subreddits} ${subWord} · ${users} followed ${userWord}`;
@@ -356,7 +364,7 @@ function updateCountsAndSummary() {
 function buildThumbnailElement(item) {
   const link = document.createElement("a");
   link.className = `thumb-link${item.kind === "user" ? " is-user" : ""}`;
-  link.href = item.infoUrl;
+  link.href = safeRedditHref(item.infoUrl);
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.title = `Open ${item.prefixedName} in a new tab`;
@@ -374,6 +382,7 @@ function buildThumbnailElement(item) {
     img.className = "thumb-img";
     img.loading = "lazy";
     img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
     img.alt = `${item.prefixedName} thumbnail`;
     img.src = item.thumbnailCandidates[idx];
     img.addEventListener("error", () => {
@@ -410,6 +419,7 @@ function buildCardElement(item) {
     banner.alt = "";
     banner.loading = "lazy";
     banner.decoding = "async";
+    banner.referrerPolicy = "no-referrer";
     banner.addEventListener("error", () => banner.remove());
     media.appendChild(banner);
   }
@@ -440,9 +450,10 @@ function buildCardElement(item) {
   const nameEl = document.createElement("h2");
   nameEl.className = "card-name";
   nameEl.textContent = item.prefixedName;
-  nameEl.title = item.title && item.title !== item.prefixedName
-    ? `${item.prefixedName} — ${item.title}`
-    : item.prefixedName;
+  nameEl.title =
+    item.title && item.title !== item.prefixedName
+      ? `${item.prefixedName} — ${item.title}`
+      : item.prefixedName;
   body.appendChild(nameEl);
 
   const metaEl = document.createElement("p");
@@ -453,7 +464,8 @@ function buildCardElement(item) {
   const descEl = document.createElement("p");
   descEl.className = "card-desc";
   const summaryLine = item.description || (item.title !== item.prefixedName ? item.title : "");
-  descEl.textContent = summaryLine || (item.kind === "user" ? "Reddit user profile" : "Reddit community");
+  descEl.textContent =
+    summaryLine || (item.kind === "user" ? "Reddit user profile" : "Reddit community");
   if (summaryLine) {
     descEl.title = summaryLine;
   }
@@ -468,7 +480,7 @@ function buildCardElement(item) {
   // 1. Open in new tab for info
   const infoBtn = document.createElement("a");
   infoBtn.className = "btn-card btn-info";
-  infoBtn.href = item.infoUrl;
+  infoBtn.href = safeRedditHref(item.infoUrl);
   infoBtn.target = "_blank";
   infoBtn.rel = "noopener noreferrer";
   infoBtn.title = `Open ${item.prefixedName} in a new tab`;
@@ -502,6 +514,9 @@ function buildCardElement(item) {
 }
 
 function renderGrid() {
+  state.renderToken += 1;
+  const currentToken = state.renderToken;
+
   updateCountsAndSummary();
 
   if (state.items.length === 0) {
@@ -509,7 +524,8 @@ function renderGrid() {
     showStatePanel({
       iconText: "🧭",
       title: "No subscriptions found",
-      message: "You aren't subscribed to any subreddits or following any users on this Reddit account yet.",
+      message:
+        "You aren't subscribed to any subreddits or following any users on this Reddit account yet.",
       actions: [
         { label: "Explore Reddit", href: "https://www.reddit.com/subreddits/", primary: true },
         { label: "Refresh", onClick: () => loadSubscriptions() }
@@ -550,18 +566,72 @@ function renderGrid() {
   els.skeletonGrid.classList.add("hidden");
   els.subGrid.classList.remove("hidden");
 
-  const frag = document.createDocumentFragment();
-  for (const item of visible) {
-    frag.appendChild(buildCardElement(item));
+  if (visible.length <= RENDER_BATCH_THRESHOLD) {
+    const frag = document.createDocumentFragment();
+    for (const item of visible) {
+      frag.appendChild(buildCardElement(item));
+    }
+    els.subGrid.replaceChildren(frag);
+    return;
   }
-  els.subGrid.replaceChildren(frag);
+
+  // Batch DOM construction across animation frames for large subscription lists,
+  // with a timer fallback so rendering still completes if the tab is in the background.
+  const scheduleBatch = (callback) => {
+    if (document.hidden || typeof requestAnimationFrame !== "function") {
+      setTimeout(callback, 0);
+      return;
+    }
+    let ran = false;
+    const runOnce = () => {
+      if (ran) return;
+      ran = true;
+      clearTimeout(fallbackTimer);
+      callback();
+    };
+    const fallbackTimer = setTimeout(runOnce, 50);
+    requestAnimationFrame(runOnce);
+  };
+
+  const firstFrag = document.createDocumentFragment();
+  for (let i = 0; i < RENDER_BATCH_SIZE && i < visible.length; i += 1) {
+    firstFrag.appendChild(buildCardElement(visible[i]));
+  }
+  els.subGrid.replaceChildren(firstFrag);
+
+  let offset = RENDER_BATCH_SIZE;
+  const appendNextBatch = () => {
+    if (state.renderToken !== currentToken || state.isLoading) return;
+    const frag = document.createDocumentFragment();
+    const end = Math.min(offset + RENDER_BATCH_SIZE, visible.length);
+    for (let i = offset; i < end; i += 1) {
+      frag.appendChild(buildCardElement(visible[i]));
+    }
+    els.subGrid.appendChild(frag);
+    offset = end;
+    if (offset < visible.length) {
+      scheduleBatch(appendNextBatch);
+    }
+  };
+  scheduleBatch(appendNextBatch);
 }
 
 /* ---------- Unsubscribe / Unfollow + Undo ---------- */
 
+async function ensureRulesQuietly() {
+  try {
+    await ensureRedditHeaderRules();
+  } catch (err) {
+    console.warn("SubGrid: unable to verify DNR header rules.", err);
+  }
+}
+
 async function handleUnsubscribe(item, cardEl, btnEl) {
   if (state.pendingFullnames.has(item.fullname)) return;
   state.pendingFullnames.add(item.fullname);
+
+  const actionGeneration = state.loadGeneration;
+  const actionUser = state.user?.name || null;
 
   const originalChildren = Array.from(btnEl.childNodes);
   btnEl.disabled = true;
@@ -572,6 +642,7 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
   btnEl.replaceChildren(spinner, label);
 
   try {
+    await ensureRulesQuietly();
     const result = await setSubscription({
       fullname: item.fullname,
       subscribe: false,
@@ -588,7 +659,10 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
 
     cardEl.classList.add("is-removing");
     setTimeout(() => {
-      cardEl.remove();
+      if (state.isLoading || state.loadGeneration !== actionGeneration) return;
+      if (cardEl.isConnected) {
+        cardEl.remove();
+      }
       updateCountsAndSummary();
       if (state.items.length === 0 || els.subGrid.children.length === 0) {
         renderGrid();
@@ -600,7 +674,17 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
       message: `${pastVerb} ${item.prefixedName}`,
       actionLabel: "Undo",
       onAction: async () => {
+        if (state.pendingFullnames.has(item.fullname)) return;
+        if (actionUser && state.user?.name && state.user.name !== actionUser) {
+          showToast({
+            message: "Cannot undo after switching Reddit accounts.",
+            isError: true
+          });
+          return;
+        }
+        state.pendingFullnames.add(item.fullname);
         try {
+          await ensureRulesQuietly();
           const undoRes = await setSubscription({
             fullname: item.fullname,
             subscribe: true,
@@ -608,10 +692,13 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
             preferredBase: state.activeBase
           });
           if (undoRes.modhash) state.modhash = undoRes.modhash;
+          if (undoRes.base) state.activeBase = undoRes.base;
           if (!state.items.some((entry) => entry.fullname === item.fullname)) {
             state.items.push(item);
           }
-          renderGrid();
+          if (!state.isLoading) {
+            renderGrid();
+          }
           showToast({
             message: `${item.kind === "user" ? "Re-followed" : "Re-subscribed to"} ${item.prefixedName}`,
             durationMs: 3200
@@ -621,6 +708,8 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
             message: `Could not undo for ${item.prefixedName}: ${undoErr.message}`,
             isError: true
           });
+        } finally {
+          state.pendingFullnames.delete(item.fullname);
         }
       }
     });
@@ -638,25 +727,36 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
 
 /* ---------- Lazy Avatar Enrichment for Followed Users ---------- */
 
-async function enrichMissingUserAvatars(items, signal) {
-  const targets = items.filter(
-    (item) => item.kind === "user" && item.thumbnailCandidates.length === 0
-  );
+async function enrichMissingUserAvatars(items, signal, activeBase) {
+  const targets = items
+    .filter((item) => item.kind === "user" && item.thumbnailCandidates.length === 0)
+    .slice(0, MAX_AVATAR_ENRICHMENTS);
   if (targets.length === 0) return;
 
-  const CONCURRENCY = 3;
+  const CONCURRENCY = 2;
   let cursor = 0;
+  let rateLimited = false;
 
   async function worker() {
     while (cursor < targets.length) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || rateLimited) return;
       const item = targets[cursor];
       cursor += 1;
 
-      const avatarUrl = await fetchUserAvatarFallback(item.name, signal);
+      const { avatarUrl, rateLimited: hitLimit } = await fetchUserAvatarFallback(
+        item.name,
+        signal,
+        activeBase
+      );
+      if (hitLimit) {
+        rateLimited = true;
+        return;
+      }
       if (signal?.aborted || !avatarUrl) continue;
 
-      item.thumbnailCandidates.push(avatarUrl);
+      if (!item.thumbnailCandidates.includes(avatarUrl)) {
+        item.thumbnailCandidates.push(avatarUrl);
+      }
       const card = els.subGrid.querySelector(`[data-fullname="${CSS.escape(item.fullname)}"]`);
       const thumbLink = card?.querySelector(".thumb-link");
       if (thumbLink) {
@@ -664,6 +764,7 @@ async function enrichMissingUserAvatars(items, signal) {
         img.className = "thumb-img";
         img.loading = "lazy";
         img.decoding = "async";
+        img.referrerPolicy = "no-referrer";
         img.alt = `${item.prefixedName} thumbnail`;
         img.src = avatarUrl;
         img.addEventListener("error", () => {
@@ -689,6 +790,8 @@ async function loadSubscriptions() {
   const controller = new AbortController();
   state.abortController = controller;
   state.isLoading = true;
+  state.loadGeneration += 1;
+  state.renderToken += 1;
 
   els.refreshBtn.disabled = true;
   els.refreshBtn.classList.add("spinning");
@@ -747,15 +850,25 @@ async function loadSubscriptions() {
     if (result.modhash) state.modhash = result.modhash;
     if (result.base) state.activeBase = result.base;
 
+    state.isLoading = false;
     renderGrid();
 
+    if (result.truncated) {
+      showToast({
+        message: `Loaded the first ${result.items.length} subscriptions (Reddit pagination cap reached).`,
+        durationMs: 6000
+      });
+    }
+
     // Quietly enrich followed user avatars if any lacked icon_img in subscriber.json
-    enrichMissingUserAvatars(state.items, controller.signal);
+    enrichMissingUserAvatars(state.items, controller.signal, state.activeBase).catch(() => {});
   } catch (err) {
     if (err?.name === "AbortError") return;
 
     if (err instanceof RedditAuthError) {
       state.items = [];
+      state.user = null;
+      state.modhash = "";
       renderAccount(null);
       els.controlsBar.classList.add("hidden");
       els.summarySubtitle.textContent = "Sign in required";
@@ -797,7 +910,19 @@ function syncFilterTabUI() {
     const active = tab.dataset.filter === state.filter;
     tab.classList.toggle("active", active);
     tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
   }
+}
+
+function activateFilterTabByIndex(index) {
+  const count = els.filterTabs.length;
+  if (count === 0) return;
+  const wrapped = ((index % count) + count) % count;
+  const target = els.filterTabs[wrapped];
+  state.filter = target.dataset.filter || "all";
+  syncFilterTabUI();
+  target.focus();
+  renderGrid();
 }
 
 function wireEvents() {
@@ -809,13 +934,29 @@ function wireEvents() {
     await saveTheme(next);
   });
 
-  for (const tab of els.filterTabs) {
+  els.filterTabs.forEach((tab, index) => {
     tab.addEventListener("click", () => {
       state.filter = tab.dataset.filter || "all";
       syncFilterTabUI();
       renderGrid();
     });
-  }
+
+    tab.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        activateFilterTabByIndex(index + 1);
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        activateFilterTabByIndex(index - 1);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        activateFilterTabByIndex(0);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        activateFilterTabByIndex(els.filterTabs.length - 1);
+      }
+    });
+  });
 
   let searchTimer = null;
   els.searchInput.addEventListener("input", () => {
@@ -847,7 +988,14 @@ function wireEvents() {
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "/" && document.activeElement !== els.searchInput && !event.metaKey && !event.ctrlKey) {
+    if (
+      event.key === "/" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      document.activeElement !== els.searchInput &&
+      !isEditableTarget(event.target)
+    ) {
       if (!els.controlsBar.classList.contains("hidden")) {
         event.preventDefault();
         els.searchInput.focus();
@@ -865,9 +1013,13 @@ function wireEvents() {
 /* ---------- Boot ---------- */
 
 async function init() {
+  observeTopbarHeight();
   await initTheme();
   wireEvents();
+  await ensureRulesQuietly();
   await loadSubscriptions();
 }
 
-init();
+init().catch((err) => {
+  console.error("SubGrid: initialization error.", err);
+});
