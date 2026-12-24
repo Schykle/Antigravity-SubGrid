@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>SubGrid Unit &amp; Module Test Suite</title>
+  </head>
+  <body>
+    <pre id="test-result">RUNNING</pre>
+    <script type="module">
+      import {
+        REDDIT_SUBSCRIBE_RULE_IDS,
+        buildRedditHeaderRules,
+        ensureRedditHeaderRules
+      } from "../dnr-rules.js";
+      import {
+        filterAndSortItems,
+        formatMembers,
+        getMonogram,
+        hexToSoftRgba,
+        isEditableTarget,
+        normalizeSavedTheme
+      } from "../grid-utils.js";
+      import {
+        RedditApiError,
+        RedditAuthError,
+        cleanImageUrl,
+        cleanText,
+        fetchAllSubscriptions,
+        fetchSession,
+        fetchUserAvatarFallback,
+        isSafeRedditUrl,
+        normalizeSubscriptionItem,
+        parseRetryAfterMs,
+        setSubscription
+      } from "../reddit-api.js";
+
+      const resultEl = document.getElementById("test-result");
+      const results = [];
+
+      function assert(condition, message) {
+        if (!condition) {
+          throw new Error(`Assertion failed: ${message}`);
+        }
+      }
+
+      async function test(name, fn) {
+        await fn();
+        results.push(`PASS: ${name}`);
+      }
+
+      function makeResponse({
+        status = 200,
+        body = "{}",
+        contentType = "application/json",
+        redirected = false,
+        url = "https://www.reddit.com/api/me.json",
+        headers = {}
+      } = {}) {
+        const map = new Map(
+          Object.entries({ "content-type": contentType, ...headers }).map(([k, v]) => [
+            k.toLowerCase(),
+            v
+          ])
+        );
+        return {
+          ok: status >= 200 && status < 300,
+          status,
+          redirected,
+          url,
+          headers: { get: (k) => map.get(String(k).toLowerCase()) ?? null },
+          async text() {
+            return typeof body === "string" ? body : JSON.stringify(body);
+          }
+        };
+      }
+
+      try {
+        /* ---------- DNR Rules ---------- */
+        await test("dnr-rules: buildRedditHeaderRules scopes strictly to extension ID + HTTPS POST", async () => {
+          const extId = "abcdefghijklmnopabcdefghijklmnop";
+          const rules = buildRedditHeaderRules(extId);
+          assert(rules.length === 2, "expected 2 DNR rules");
+          assert(rules[0].id === REDDIT_SUBSCRIBE_RULE_IDS[0], "rule 1 ID");
+          assert(rules[1].id === REDDIT_SUBSCRIBE_RULE_IDS[1], "rule 2 ID");
+          assert(rules[0].condition.urlFilter === "|https://www.reddit.com/api/subscribe^", "www urlFilter");
+          assert(rules[1].condition.urlFilter === "|https://old.reddit.com/api/subscribe^", "old urlFilter");
+          for (const rule of rules) {
+            assert(rule.condition.initiatorDomains.length === 1 && rule.condition.initiatorDomains[0] === extId, "initiatorDomains");
+            assert(rule.condition.requestMethods.length === 1 && rule.condition.requestMethods[0] === "post", "POST only");
+            assert(rule.condition.resourceTypes.length === 1 && rule.condition.resourceTypes[0] === "xmlhttprequest", "xhr only");
+            assert(!("excludedInitiatorDomains" in rule.condition), "no broad excludedInitiatorDomains");
+          }
+          let threw = false;
+          try {
+            buildRedditHeaderRules("   ");
+          } catch {
+            threw = true;
+          }
+          assert(threw, "empty extensionId throws");
+        });
+
+        await test("dnr-rules: ensureRedditHeaderRules registers dynamic rules idempotently", async () => {
+          let captured = null;
+          window.chrome = {
+            runtime: { id: "mockextid123" },
+            declarativeNetRequest: {
+              async updateDynamicRules(opts) {
+                captured = opts;
+              }
+            }
+          };
+          const ok = await ensureRedditHeaderRules();
+          assert(ok === true, "returns true");
+          assert(captured.removeRuleIds.join(",") === "1,2", "removes existing IDs");
+          assert(captured.addRules[0].condition.initiatorDomains[0] === "mockextid123", "uses runtime.id");
+        });
+
+        /* ---------- Service Worker (background.js) ---------- */
+        await test("background.js: top-level listeners + MV3 getContexts tab focus + fallback", async () => {
+          const calls = [];
+          let mockContexts = [];
+          window.chrome = {
+            runtime: {
+              id: "mockext",
+              getURL: (p) => `chrome-extension://mockext/${p}`,
+              async getContexts(filter) {
+                calls.push(["getContexts", filter]);
+                return mockContexts;
+              },
+              onInstalled: { addListener: () => calls.push(["onInstalled"]) },
+              onStartup: { addListener: () => calls.push(["onStartup"]) }
+            },
+            declarativeNetRequest: {
+              async updateDynamicRules(opts) {
+                calls.push(["updateDynamicRules", opts.addRules.length]);
+              }
+            },
+            tabs: {
+              async query(q) {
+                calls.push(["tabs.query", q]);
+                return [];
+              },
+              async update(id, opts) {
+                calls.push(["tabs.update", id, opts]);
+              },
+              async create(opts) {
+                calls.push(["tabs.create", opts]);
+              }
+            },
+            windows: {
+              async update(id, opts) {
+                calls.push(["windows.update", id, opts]);
+              }
+            },
+            action: {
+              onClicked: { addListener: () => calls.push(["action.onClicked"]) }
+            }
+          };
+
+          const { openOrFocusGridPage } = await import("../background.js");
+          assert(calls.some((c) => c[0] === "onInstalled"), "onInstalled");
+          assert(calls.some((c) => c[0] === "onStartup"), "onStartup");
+          assert(calls.some((c) => c[0] === "action.onClicked"), "action.onClicked");
+
+          calls.length = 0;
+          mockContexts = [];
+          await openOrFocusGridPage();
+          assert(calls.some((c) => c[0] === "tabs.create"), "creates new tab");
+
+          calls.length = 0;
+          mockContexts = [
+            {
+              contextType: "TAB",
+              tabId: 101,
+              windowId: 5,
+              documentUrl: "chrome-extension://mockext/grid.html?ref=1"
+            }
+          ];
+          await openOrFocusGridPage();
+          assert(calls.some((c) => c[0] === "tabs.update" && c[1] === 101), "focuses tab via getContexts");
+          assert(calls.some((c) => c[0] === "windows.update" && c[1] === 5), "focuses window");
+          assert(!calls.some((c) => c[0] === "tabs.create"), "no duplicate tab");
+
+          calls.length = 0;
+          window.chrome.tabs.update = async () => {
+            throw new Error("Tab closed");
+          };
+          await openOrFocusGridPage();
+          assert(calls.some((c) => c[0] === "tabs.create"), "falls back to create on closed tab");
+        });
+
+        /* ---------- Grid Utils ---------- */
+        await test("grid-utils: hexToSoftRgba handles 00 channels accurately (#0079D3, #000000, #0f0)", async () => {
+          assert(hexToSoftRgba("#0079D3", 0.28) === "rgba(0, 121, 211, 0.28)", "#0079D3");
+          assert(hexToSoftRgba("#000000", 0.5) === "rgba(0, 0, 0, 0.5)", "#000000");
+          assert(hexToSoftRgba("#EA0027", 0.25) === "rgba(234, 0, 39, 0.25)", "#EA0027");
+          assert(hexToSoftRgba("#0f0", 0.2) === "rgba(0, 255, 0, 0.2)", "3-digit hex");
+          assert(hexToSoftRgba("not-a-color", 0.26) === "rgba(255, 69, 0, 0.26)", "invalid fallback");
+        });
+
+        await test("grid-utils: formatMembers, getMonogram, theme validation, editable target", async () => {
+          assert(formatMembers(1_500_000, "subreddit") === "1.5M members", "1.5M");
+          assert(formatMembers(1, "user") === "1 follower", "1 follower");
+          assert(formatMembers(0, "user") === "Followed user", "0 user followers");
+          assert(formatMembers(NaN, "subreddit") === "Community", "NaN fallback");
+          assert(getMonogram("r_dev") === "RD", "monogram");
+          assert(normalizeSavedTheme("light") === "light", "light valid");
+          assert(normalizeSavedTheme("dark") === "dark", "dark valid");
+          assert(normalizeSavedTheme("neon") === null, "invalid theme rejected");
+          assert(isEditableTarget({ tagName: "SELECT" }) === true, "select is editable");
+          assert(isEditableTarget({ tagName: "BUTTON" }) === false, "button not editable");
+        });
+
+        await test("grid-utils: filterAndSortItems case-insensitive ties + NSFW + search", async () => {
+          const items = [
+            { fullname: "t5_1", kind: "subreddit", name: "Beta", prefixedName: "r/Beta", title: "Beta", description: "", subscribers: 100, over18: false },
+            { fullname: "t5_2", kind: "subreddit", name: "alpha", prefixedName: "r/alpha", title: "Alpha", description: "JS news", subscribers: 100, over18: true },
+            { fullname: "t5_3", kind: "user", name: "Charlie", prefixedName: "u/Charlie", title: "Charlie", description: "", subscribers: 50, over18: false }
+          ];
+          const byMembers = filterAndSortItems(items, { sort: "members-desc" });
+          assert(byMembers[0].name === "alpha" && byMembers[1].name === "Beta", "case-insensitive tie-break");
+          const noNsfw = filterAndSortItems(items, { hideNsfw: true });
+          assert(noNsfw.length === 2 && !noNsfw.some((i) => i.over18), "hides 18+");
+          const usersOnly = filterAndSortItems(items, { filter: "user" });
+          assert(usersOnly.length === 1 && usersOnly[0].name === "Charlie", "users filter");
+          const searched = filterAndSortItems(items, { search: "js news" });
+          assert(searched.length === 1 && searched[0].name === "alpha", "description search");
+        });
+
+        /* ---------- Reddit API Security & Resilience ---------- */
+        await test("reddit-api: cleanImageUrl, cleanText, isSafeRedditUrl, parseRetryAfterMs", async () => {
+          assert(cleanImageUrl("https://styles.redditmedia.com/x.png?w=64&amp;s=1") === "https://styles.redditmedia.com/x.png?w=64&s=1", "decodes &amp;");
+          assert(cleanImageUrl("//i.redd.it/p.png") === "https://i.redd.it/p.png", "upgrades //");
+          assert(cleanImageUrl("http://b.thumbs.redditmedia.com/x.png") === "https://b.thumbs.redditmedia.com/x.png", "upgrades http reddit CDN");
+          assert(cleanImageUrl("http://untrusted.example/a.png") === null, "rejects http third-party");
+          assert(cleanImageUrl("javascript:alert(1)") === null, "rejects javascript:");
+          assert(cleanImageUrl("data:image/png;base64,AA==") === null, "rejects data:");
+          assert(cleanImageUrl("https://u:p@i.redd.it/a.png") === null, "rejects credentials");
+
+          assert(cleanText("&amp;lt;img src=x&amp;gt;") === "&lt;img src=x&gt;", "single-pass decode");
+          assert(cleanText("A &amp; B&#39;s&nbsp;C &#x27;D") === "A & B's C 'D", "entity decode");
+
+          assert(isSafeRedditUrl("https://www.reddit.com/r/webdev/") === true, "safe www");
+          assert(isSafeRedditUrl("https://old.reddit.com/user/test/") === true, "safe old");
+          assert(isSafeRedditUrl("https://evil.reddit.com.attacker.com/") === false, "rejects spoofed host");
+          assert(isSafeRedditUrl("http://www.reddit.com/r/webdev/") === false, "rejects http");
+
+          assert(parseRetryAfterMs("0", 2000) === 500, "Retry-After 0 clamps min");
+          assert(parseRetryAfterMs("6", 2000) === 6000, "Retry-After seconds");
+          assert(parseRetryAfterMs("120", 2000) === 15000, "Retry-After clamps max");
+          const now = Date.UTC(2026, 11, 24, 10, 0, 0);
+          assert(parseRetryAfterMs("Thu, 24 Dec 2026 10:00:05 GMT", 2000, now) === 5000, "Retry-After HTTP-date");
+        });
+
+        await test("reddit-api: normalizeSubscriptionItem edge cases", async () => {
+          const fromUrl = normalizeSubscriptionItem({ data: { name: "t5_a", url: "/r/FallbackName/" } });
+          assert(fromUrl.name === "FallbackName" && fromUrl.prefixedName === "r/FallbackName", "url fallback");
+          const user = normalizeSubscriptionItem({
+            data: { name: "t5_u", subreddit_type: "user", display_name: "u_bob", snoovatar_img: "https://i.redd.it/s.png", subscribers: -5 }
+          });
+          assert(user.kind === "user" && user.name === "bob" && user.subscribers === null && user.thumbnailCandidates[0] === "https://i.redd.it/s.png", "user item");
+          assert(normalizeSubscriptionItem({ data: { name: "t5_noname" } }) === null, "rejects empty shortName");
+        });
+
+        await test("reddit-api: fetchSession falls back when www returns empty object", async () => {
+          window.fetch = async (url) => {
+            if (url.startsWith("https://www.reddit.com/api/me.json")) return makeResponse({ body: { data: {} } });
+            if (url.startsWith("https://old.reddit.com/api/me.json")) {
+              return makeResponse({ body: { data: { name: "schykle", modhash: "mh_old" } } });
+            }
+            throw new Error("unexpected " + url);
+          };
+          const session = await fetchSession();
+          assert(session.loggedIn === true && session.user.name === "schykle" && session.modhash === "mh_old", "fell back to old.reddit.com");
+        });
+
+        await test("reddit-api: fetchAllSubscriptions paginates, deduplicates, and throws RedditAuthError on page-2 401", async () => {
+          let hits = 0;
+          window.fetch = async (url) => {
+            hits += 1;
+            if (hits === 1) {
+              return makeResponse({
+                body: {
+                  kind: "Listing",
+                  data: {
+                    after: "t5_cursor1",
+                    modhash: "mh1",
+                    children: [
+                      { data: { name: "t5_1", display_name: "one" } },
+                      { data: { name: "t5_1", display_name: "one" } }
+                    ]
+                  }
+                }
+              });
+            }
+            return makeResponse({
+              body: {
+                kind: "Listing",
+                data: {
+                  after: null,
+                  children: [{ data: { name: "t5_2", display_name: "two" } }]
+                }
+              }
+            });
+          };
+          const res = await fetchAllSubscriptions();
+          assert(res.items.length === 2 && res.truncated === false, "paginated + deduplicated");
+
+          hits = 0;
+          window.fetch = async () => {
+            hits += 1;
+            if (hits === 1) {
+              return makeResponse({
+                body: { kind: "Listing", data: { after: "c1", children: [{ data: { name: "t5_1", display_name: "one" } }] } }
+              });
+            }
+            return makeResponse({ status: 401, body: {} });
+          };
+          let authErr = false;
+          try {
+            await fetchAllSubscriptions();
+          } catch (e) {
+            authErr = e instanceof RedditAuthError;
+          }
+          assert(authErr, "page-2 401 throws RedditAuthError");
+        });
+
+        await test("reddit-api: setSubscription rejects HTTP 200 HTML, handles login redirect, refreshes modhash on 403", async () => {
+          window.fetch = async () =>
+            makeResponse({ status: 200, contentType: "text/html", body: "<html>Challenge</html>" });
+          let threwHtml = false;
+          try {
+            await setSubscription({ fullname: "t5_1", subscribe: false, modhash: "m1" });
+          } catch (e) {
+            threwHtml = e instanceof RedditApiError;
+          }
+          assert(threwHtml, "HTTP 200 HTML throws RedditApiError");
+
+          window.fetch = async () =>
+            makeResponse({ status: 200, redirected: true, url: "https://www.reddit.com/login/", contentType: "text/html", body: "<html>Login</html>" });
+          let threwAuth = false;
+          try {
+            await setSubscription({ fullname: "t5_1", subscribe: false, modhash: "m1" });
+          } catch (e) {
+            threwAuth = e instanceof RedditAuthError;
+          }
+          assert(threwAuth, "login redirect throws RedditAuthError");
+
+          let postTries = 0;
+          window.fetch = async (url, opts) => {
+            if (url.includes("/api/me.json")) {
+              return makeResponse({ body: { data: { name: "alice", modhash: "fresh_token" } } });
+            }
+            postTries += 1;
+            if (postTries === 1) return makeResponse({ status: 403, body: {} });
+            assert(opts.headers["X-Modhash"] === "fresh_token", "uses refreshed token");
+            assert(opts.headers["X-Requested-With"] === "XMLHttpRequest", "sends X-Requested-With");
+            return makeResponse({ status: 200, body: {} });
+          };
+          const okRes = await setSubscription({ fullname: "t5_1", subscribe: false, modhash: "old_token" });
+          assert(okRes.ok === true && okRes.modhash === "fresh_token", "refreshes modhash on 403");
+        });
+
+        await test("reddit-api: fetchUserAvatarFallback respects preferredBase & reports 429", async () => {
+          window.fetch = async (url) => {
+            assert(url.startsWith("https://old.reddit.com/user/alice/about.json"), "uses preferredBase");
+            return makeResponse({
+              body: { data: { subreddit: { icon_img: "https://styles.redditmedia.com/u_alice.png" } } }
+            });
+          };
+          const ok = await fetchUserAvatarFallback("alice", undefined, "https://old.reddit.com");
+          assert(ok.avatarUrl === "https://styles.redditmedia.com/u_alice.png" && ok.rateLimited === false, "subreddit icon_img fallback");
+
+          window.fetch = async () => makeResponse({ status: 429, body: {} });
+          const limited = await fetchUserAvatarFallback("alice", undefined, "https://old.reddit.com");
+          assert(limited.avatarUrl === null && limited.rateLimited === true, "flags 429 rateLimited");
+        });
+
+        resultEl.textContent = `UNIT_SUITE_PASSED (${results.length} tests)\n` + results.join("\n");
+      } catch (err) {
+        resultEl.textContent = `UNIT_SUITE_FAILED: ${err?.stack || err}`;
+      }
+    </script>
+  </body>
+</html>
