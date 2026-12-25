@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SubGrid for Reddit",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minimum_chrome_version": "116",
   "description": "View all your joined Reddit communities and followed users in a clean visual grid with quick unfollow/unsubscribe and info buttons.",
   "icons": {
@@ -32,6 +32,6 @@
     "https://old.reddit.com/*"
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src https://www.reddit.com https://old.reddit.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
   }
 }

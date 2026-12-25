@@ -21,6 +21,11 @@ const FALLBACK_REDDIT_URL = "https://www.reddit.com/";
 const RENDER_BATCH_THRESHOLD = 60;
 const RENDER_BATCH_SIZE = 40;
 const MAX_AVATAR_ENRICHMENTS = 60;
+const MAX_VISIBLE_TOASTS = 4;
+
+let hasSavedTheme = false;
+let searchTimer = null;
+const toastDismissMap = new WeakMap();
 
 const state = {
   items: [],
@@ -95,6 +100,7 @@ async function readSavedTheme() {
 async function saveTheme(theme) {
   const valid = normalizeSavedTheme(theme);
   if (!valid) return;
+  hasSavedTheme = true;
   try {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       await chrome.storage.local.set({ [STORAGE_THEME_KEY]: valid });
@@ -123,9 +129,29 @@ function applyTheme(theme) {
 
 async function initTheme() {
   const saved = await readSavedTheme();
-  const preferred =
-    saved || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  hasSavedTheme = Boolean(saved);
+  const colorSchemeQuery = window.matchMedia("(prefers-color-scheme: light)");
+  const preferred = saved || (colorSchemeQuery.matches ? "light" : "dark");
   applyTheme(preferred);
+
+  if (typeof colorSchemeQuery.addEventListener === "function") {
+    colorSchemeQuery.addEventListener("change", (event) => {
+      if (!hasSavedTheme) {
+        applyTheme(event.matches ? "light" : "dark");
+      }
+    });
+  }
+
+  if (typeof chrome !== "undefined" && chrome.storage?.onChanged?.addListener) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "local" || !(STORAGE_THEME_KEY in changes)) return;
+      const nextTheme = normalizeSavedTheme(changes[STORAGE_THEME_KEY]?.newValue);
+      if (nextTheme) {
+        hasSavedTheme = true;
+        applyTheme(nextTheme);
+      }
+    });
+  }
 }
 
 /* ---------- Sticky Header Height Sync ---------- */
@@ -189,6 +215,20 @@ function unsubIcon() {
 /* ---------- Toasts ---------- */
 
 function showToast({ message, actionLabel, onAction, isError = false, durationMs = 7000 }) {
+  while (els.toastRegion.children.length >= MAX_VISIBLE_TOASTS) {
+    const oldestEvictable = Array.from(els.toastRegion.children).find((node) => {
+      const actionBtn = node.querySelector(".toast-action");
+      return !actionBtn || !actionBtn.disabled;
+    });
+    if (!oldestEvictable) break;
+    const evictDismiss = toastDismissMap.get(oldestEvictable);
+    if (typeof evictDismiss === "function") {
+      evictDismiss();
+    } else {
+      oldestEvictable.remove();
+    }
+  }
+
   const toast = document.createElement("div");
   toast.className = `toast${isError ? " is-error" : ""}`;
   toast.setAttribute("role", isError ? "alert" : "status");
@@ -212,6 +252,7 @@ function showToast({ message, actionLabel, onAction, isError = false, durationMs
     clearTimer();
     toast.remove();
   };
+  toastDismissMap.set(toast, dismiss);
 
   const actionsWrap = document.createElement("div");
   actionsWrap.className = "toast-actions";
@@ -547,6 +588,7 @@ function renderGrid() {
           label: "Reset filters",
           primary: true,
           onClick: () => {
+            cancelPendingSearch();
             state.filter = "all";
             state.search = "";
             state.hideNsfw = false;
@@ -626,6 +668,23 @@ async function ensureRulesQuietly() {
   }
 }
 
+function restoreCardUnsubButton(fullname, item, fallbackBtn, fallbackChildren) {
+  if (fallbackBtn?.isConnected) {
+    fallbackBtn.disabled = false;
+    fallbackBtn.replaceChildren(...fallbackChildren);
+    return;
+  }
+
+  const liveBtn = els.subGrid.querySelector(`[data-fullname="${CSS.escape(fullname)}"] .btn-unsub`);
+  if (!liveBtn) return;
+
+  liveBtn.disabled = false;
+  const actionVerb = item.kind === "user" ? "Unfollow" : "Unsubscribe";
+  const labelEl = document.createElement("span");
+  labelEl.textContent = actionVerb;
+  liveBtn.replaceChildren(unsubIcon(), labelEl);
+}
+
 async function handleUnsubscribe(item, cardEl, btnEl) {
   if (state.pendingFullnames.has(item.fullname)) return;
   state.pendingFullnames.add(item.fullname);
@@ -649,25 +708,34 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
       modhash: state.modhash,
       preferredBase: state.activeBase
     });
-    if (result.modhash) state.modhash = result.modhash;
-    if (result.base) state.activeBase = result.base;
 
-    const removedIndex = state.items.findIndex((entry) => entry.fullname === item.fullname);
-    if (removedIndex !== -1) {
-      state.items.splice(removedIndex, 1);
+    const sameAccount = !actionUser || !state.user?.name || state.user.name === actionUser;
+    if (sameAccount) {
+      if (result.modhash) state.modhash = result.modhash;
+      if (result.base) state.activeBase = result.base;
+
+      const removedIndex = state.items.findIndex((entry) => entry.fullname === item.fullname);
+      if (removedIndex !== -1) {
+        state.items.splice(removedIndex, 1);
+      }
+
+      const liveCard = cardEl.isConnected
+        ? cardEl
+        : els.subGrid.querySelector(`[data-fullname="${CSS.escape(item.fullname)}"]`);
+      if (liveCard) {
+        liveCard.classList.add("is-removing");
+        setTimeout(() => {
+          if (state.isLoading || state.loadGeneration !== actionGeneration) return;
+          if (liveCard.isConnected) {
+            liveCard.remove();
+          }
+          updateCountsAndSummary();
+          if (state.items.length === 0 || els.subGrid.children.length === 0) {
+            renderGrid();
+          }
+        }, 200);
+      }
     }
-
-    cardEl.classList.add("is-removing");
-    setTimeout(() => {
-      if (state.isLoading || state.loadGeneration !== actionGeneration) return;
-      if (cardEl.isConnected) {
-        cardEl.remove();
-      }
-      updateCountsAndSummary();
-      if (state.items.length === 0 || els.subGrid.children.length === 0) {
-        renderGrid();
-      }
-    }, 200);
 
     const pastVerb = item.kind === "user" ? "Unfollowed" : "Unsubscribed from";
     showToast({
@@ -704,6 +772,9 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
             durationMs: 3200
           });
         } catch (undoErr) {
+          if (undoErr instanceof RedditAuthError) {
+            state.modhash = "";
+          }
           showToast({
             message: `Could not undo for ${item.prefixedName}: ${undoErr.message}`,
             isError: true
@@ -714,8 +785,10 @@ async function handleUnsubscribe(item, cardEl, btnEl) {
       }
     });
   } catch (err) {
-    btnEl.disabled = false;
-    btnEl.replaceChildren(...originalChildren);
+    if (err instanceof RedditAuthError) {
+      state.modhash = "";
+    }
+    restoreCardUnsubButton(item.fullname, item, btnEl, originalChildren);
     showToast({
       message: `Failed to ${item.kind === "user" ? "unfollow" : "unsubscribe from"} ${item.prefixedName}: ${err.message}`,
       isError: true
@@ -925,6 +998,13 @@ function activateFilterTabByIndex(index) {
   renderGrid();
 }
 
+function cancelPendingSearch() {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+
 function wireEvents() {
   els.refreshBtn.addEventListener("click", () => loadSubscriptions());
 
@@ -958,18 +1038,19 @@ function wireEvents() {
     });
   });
 
-  let searchTimer = null;
   els.searchInput.addEventListener("input", () => {
     const value = els.searchInput.value;
     els.searchClear.classList.toggle("hidden", value.length === 0);
-    if (searchTimer) clearTimeout(searchTimer);
+    cancelPendingSearch();
     searchTimer = setTimeout(() => {
+      searchTimer = null;
       state.search = value;
       renderGrid();
     }, 80);
   });
 
   els.searchClear.addEventListener("click", () => {
+    cancelPendingSearch();
     els.searchInput.value = "";
     els.searchClear.classList.add("hidden");
     state.search = "";
@@ -1001,6 +1082,7 @@ function wireEvents() {
         els.searchInput.focus();
       }
     } else if (event.key === "Escape" && document.activeElement === els.searchInput) {
+      cancelPendingSearch();
       els.searchInput.value = "";
       els.searchClear.classList.add("hidden");
       state.search = "";

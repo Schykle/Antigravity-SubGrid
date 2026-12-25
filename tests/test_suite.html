@@ -10,7 +10,8 @@
       import {
         REDDIT_SUBSCRIBE_RULE_IDS,
         buildRedditHeaderRules,
-        ensureRedditHeaderRules
+        ensureRedditHeaderRules,
+        rulesMatchExpected
       } from "../dnr-rules.js";
       import {
         filterAndSortItems,
@@ -115,6 +116,56 @@
           assert(captured.addRules[0].condition.initiatorDomains[0] === "mockextid123", "uses runtime.id");
         });
 
+        await test("dnr-rules: rulesMatchExpected, skips unnecessary writes, and coalesces concurrent calls", async () => {
+          const extId = "coalesceext12345";
+          const expected = buildRedditHeaderRules(extId);
+          assert(rulesMatchExpected(expected, expected) === true, "matching rules return true");
+          const drifted = JSON.parse(JSON.stringify(expected));
+          drifted[0].condition.initiatorDomains = ["otherext"];
+          assert(rulesMatchExpected(drifted, expected) === false, "drifted initiatorDomains returns false");
+          const wrongFilter = JSON.parse(JSON.stringify(expected));
+          wrongFilter[1].condition.urlFilter = "|https://evil.reddit.com/api/subscribe^";
+          assert(rulesMatchExpected(wrongFilter, expected) === false, "drifted urlFilter returns false");
+          const wrongMethod = JSON.parse(JSON.stringify(expected));
+          wrongMethod[0].condition.requestMethods = ["get"];
+          assert(rulesMatchExpected(wrongMethod, expected) === false, "drifted requestMethods returns false");
+
+          // Skip updateDynamicRules when existing rules match
+          let updateCalls = 0;
+          window.chrome = {
+            runtime: { id: extId },
+            declarativeNetRequest: {
+              async getDynamicRules() {
+                return expected;
+              },
+              async updateDynamicRules() {
+                updateCalls += 1;
+              }
+            }
+          };
+          assert((await ensureRedditHeaderRules()) === true, "returns true when already matched");
+          assert(updateCalls === 0, "skips updateDynamicRules when rules match");
+
+          // Write when missing/drifted, and coalesce two concurrent calls
+          let concurrentUpdates = 0;
+          window.chrome = {
+            runtime: { id: extId },
+            declarativeNetRequest: {
+              async getDynamicRules() {
+                await new Promise((r) => setTimeout(r, 20));
+                return drifted;
+              },
+              async updateDynamicRules() {
+                concurrentUpdates += 1;
+                await new Promise((r) => setTimeout(r, 20));
+              }
+            }
+          };
+          const [r1, r2] = await Promise.all([ensureRedditHeaderRules(), ensureRedditHeaderRules()]);
+          assert(r1 === true && r2 === true, "both coalesced calls succeed");
+          assert(concurrentUpdates === 1, "coalesces concurrent calls into a single updateDynamicRules call");
+        });
+
         /* ---------- Service Worker (background.js) ---------- */
         await test("background.js: top-level listeners + MV3 getContexts tab focus + fallback", async () => {
           const calls = [];
@@ -187,6 +238,45 @@
           };
           await openOrFocusGridPage();
           assert(calls.some((c) => c[0] === "tabs.create"), "falls back to create on closed tab");
+
+          // Exact URL match rejects grid.html2 and matches grid.html#top
+          calls.length = 0;
+          window.chrome.tabs.update = async (id, opts) => {
+            calls.push(["tabs.update", id, opts]);
+          };
+          mockContexts = [
+            {
+              contextType: "TAB",
+              tabId: 202,
+              windowId: 8,
+              documentUrl: "chrome-extension://mockext/grid.html2"
+            }
+          ];
+          await openOrFocusGridPage();
+          assert(!calls.some((c) => c[0] === "tabs.update" && c[1] === 202), "does not match grid.html2");
+          assert(calls.some((c) => c[0] === "tabs.create"), "opens new tab when only grid.html2 exists");
+
+          calls.length = 0;
+          mockContexts = [
+            {
+              contextType: "TAB",
+              tabId: 303,
+              windowId: 9,
+              documentUrl: "chrome-extension://mockext/grid.html#top"
+            }
+          ];
+          await openOrFocusGridPage();
+          assert(calls.some((c) => c[0] === "tabs.update" && c[1] === 303), "matches grid.html#top");
+
+          // Concurrent clicks coalesce into one tabs.create
+          calls.length = 0;
+          mockContexts = [];
+          window.chrome.runtime.getContexts = async () => {
+            await new Promise((r) => setTimeout(r, 25));
+            return [];
+          };
+          await Promise.all([openOrFocusGridPage(), openOrFocusGridPage()]);
+          assert(calls.filter((c) => c[0] === "tabs.create").length === 1, "coalesces concurrent double-clicks");
         });
 
         /* ---------- Grid Utils ---------- */
@@ -239,6 +329,8 @@
 
           assert(cleanText("&amp;lt;img src=x&amp;gt;") === "&lt;img src=x&gt;", "single-pass decode");
           assert(cleanText("A &amp; B&#39;s&nbsp;C &#x27;D") === "A & B's C 'D", "entity decode");
+          assert(cleanText("Don&rsquo;t wait &mdash; &#8217;ok&#8217; &#x2014; now") === "Don’t wait — ’ok’ — now", "extended named & numeric entity decode");
+          assert(cleanText("bad &#0; and &#xd800; keep") === "bad &#0; and &#xd800; keep", "rejects unsafe control & surrogate code points");
 
           assert(isSafeRedditUrl("https://www.reddit.com/r/webdev/") === true, "safe www");
           assert(isSafeRedditUrl("https://old.reddit.com/user/test/") === true, "safe old");
@@ -260,9 +352,11 @@
           });
           assert(user.kind === "user" && user.name === "bob" && user.subscribers === null && user.thumbnailCandidates[0] === "https://i.redd.it/s.png", "user item");
           assert(normalizeSubscriptionItem({ data: { name: "t5_noname" } }) === null, "rejects empty shortName");
+          assert(normalizeSubscriptionItem({ data: { name: "t5_dotdot", display_name: ".." } }) === null, "rejects .. shortName");
+          assert(normalizeSubscriptionItem({ data: { name: "t5_slash", display_name: "foo/bar" } }) === null, "rejects slash in shortName");
         });
 
-        await test("reddit-api: fetchSession falls back when www returns empty object", async () => {
+        await test("reddit-api: fetchSession falls back when www returns empty object, handles 401, and merges iconUrl + modhash", async () => {
           window.fetch = async (url) => {
             if (url.startsWith("https://www.reddit.com/api/me.json")) return makeResponse({ body: { data: {} } });
             if (url.startsWith("https://old.reddit.com/api/me.json")) {
@@ -272,6 +366,24 @@
           };
           const session = await fetchSession();
           assert(session.loggedIn === true && session.user.name === "schykle" && session.modhash === "mh_old", "fell back to old.reddit.com");
+
+          window.fetch = async () => makeResponse({ status: 401, body: { error: 401 } });
+          const loggedOut = await fetchSession();
+          assert(loggedOut.loggedIn === false && loggedOut.user === null, "HTTP 401 on /api/me.json returns loggedIn: false");
+
+          window.fetch = async (url) => {
+            if (url.startsWith("https://www.reddit.com/api/me.json")) {
+              return makeResponse({ body: { data: { name: "alice", snoovatar_img: "https://i.redd.it/alice_avatar.png", modhash: "" } } });
+            }
+            return makeResponse({ body: { data: { name: "alice", modhash: "mh_merged" } } });
+          };
+          const merged = await fetchSession();
+          assert(
+            merged.loggedIn === true &&
+              merged.modhash === "mh_merged" &&
+              merged.user.iconUrl === "https://i.redd.it/alice_avatar.png",
+            "merges iconUrl from www with modhash from old"
+          );
         });
 
         await test("reddit-api: fetchAllSubscriptions paginates, deduplicates, and throws RedditAuthError on page-2 401", async () => {
@@ -323,9 +435,53 @@
             authErr = e instanceof RedditAuthError;
           }
           assert(authErr, "page-2 401 throws RedditAuthError");
+
+          // Page-2 HTTP 500 on www falls back to old.reddit.com and completes pagination
+          window.fetch = async (url) => {
+            if (url.includes("after=c_fb")) {
+              if (url.startsWith("https://www.reddit.com")) {
+                return makeResponse({ status: 500, body: {} });
+              }
+              return makeResponse({
+                body: { kind: "Listing", data: { after: null, children: [{ data: { name: "t5_2", display_name: "two" } }] } }
+              });
+            }
+            return makeResponse({
+              body: { kind: "Listing", data: { after: "c_fb", children: [{ data: { name: "t5_1", display_name: "one" } }] } }
+            });
+          };
+          const fallbackRes = await fetchAllSubscriptions();
+          assert(fallbackRes.items.length === 2 && fallbackRes.base === "https://old.reddit.com", "page-2 fallback to old.reddit.com");
+
+          // Malformed page-2 listing throws RedditApiError
+          window.fetch = async (url) => {
+            if (url.includes("after=c_bad")) {
+              return makeResponse({ body: { kind: "Listing", data: { after: null } } });
+            }
+            return makeResponse({
+              body: { kind: "Listing", data: { after: "c_bad", children: [{ data: { name: "t5_1", display_name: "one" } }] } }
+            });
+          };
+          let badPageThrew = false;
+          try {
+            await fetchAllSubscriptions();
+          } catch (e) {
+            badPageThrew = e instanceof RedditApiError;
+          }
+          assert(badPageThrew, "malformed page-2 throws RedditApiError");
         });
 
-        await test("reddit-api: setSubscription rejects HTTP 200 HTML, handles login redirect, refreshes modhash on 403", async () => {
+        await test("reddit-api: setSubscription validates fullname, rejects HTML, handles login/USER_REQUIRED, refreshes modhash", async () => {
+          for (const badName of ["../bad", "t3_123", ""]) {
+            let rejected = false;
+            try {
+              await setSubscription({ fullname: badName, subscribe: false, modhash: "m1" });
+            } catch (e) {
+              rejected = e instanceof RedditApiError;
+            }
+            assert(rejected, `rejects invalid fullname: ${badName}`);
+          }
+
           window.fetch = async () =>
             makeResponse({ status: 200, contentType: "text/html", body: "<html>Challenge</html>" });
           let threwHtml = false;
@@ -345,6 +501,20 @@
             threwAuth = e instanceof RedditAuthError;
           }
           assert(threwAuth, "login redirect throws RedditAuthError");
+
+          window.fetch = async (url) => {
+            if (url.includes("/api/me.json")) {
+              return makeResponse({ body: { data: { name: "alice", modhash: "same_mh" } } });
+            }
+            return makeResponse({ status: 200, body: { json: { errors: [["USER_REQUIRED", "Please log in", ""]] } } });
+          };
+          let userReqAuthErr = false;
+          try {
+            await setSubscription({ fullname: "t5_1", subscribe: false, modhash: "same_mh" });
+          } catch (e) {
+            userReqAuthErr = e instanceof RedditAuthError;
+          }
+          assert(userReqAuthErr, "persistent USER_REQUIRED converts to RedditAuthError");
 
           let postTries = 0;
           window.fetch = async (url, opts) => {
