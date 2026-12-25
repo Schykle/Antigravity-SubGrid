@@ -75,7 +75,17 @@ def run_static_audits():
 
     # 4. CSP check
     csp = manifest.get("content_security_policy", {}).get("extension_pages", "")
-    for required_dir in ("script-src 'self'", "object-src 'self'", "base-uri 'none'", "form-action 'none'"):
+    for required_dir in (
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' https:",
+        "connect-src https://www.reddit.com https://old.reddit.com",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ):
         assert required_dir in csp, f"Missing CSP directive: {required_dir}"
     for forbidden_csp in ("unsafe-eval", "unsafe-inline"):
         assert forbidden_csp not in csp, f"Insecure CSP directive: {forbidden_csp}"
@@ -102,12 +112,18 @@ def run_static_audits():
             (r"\.insertAdjacentHTML\s*\(", "insertAdjacentHTML()"),
             (r"\bdocument\.write\s*\(", "document.write()"),
             (r"\.then\s*\(", ".then() chain (prefer async/await)"),
+            (r"setAttribute\s*\(\s*['\"]style['\"]", "setAttribute('style', ...)"),
         ):
             assert not re.search(pattern, src), f"Forbidden pattern {label} found in {js_file.name}"
 
     html_src = (ROOT / "grid.html").read_text(encoding="utf-8")
     assert not re.search(r"\son[a-z]+\s*=", html_src, re.IGNORECASE), "Inline event handler found in grid.html"
+    assert not re.search(r"\sstyle\s*=", html_src, re.IGNORECASE), "Inline style attribute found in grid.html"
     assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html_src, re.IGNORECASE), "Inline <script> found in grid.html"
+    filter_tabs = re.findall(r'<button[^>]*class="filter-tab[^"]*"[^>]*>', html_src)
+    assert len(filter_tabs) == 3, f"Expected 3 filter-tab buttons, found {len(filter_tabs)}"
+    for tag in filter_tabs:
+        assert 'aria-controls="sub-grid"' in tag, f"Missing aria-controls='sub-grid' on filter tab: {tag}"
 
     # 7. Privacy check: no local personal home paths in repo docs/code
     for check_file in (*js_files, ROOT / "grid.html", ROOT / "grid.css", ROOT / "README.md", manifest_path):
@@ -166,6 +182,7 @@ def run_e2e_grid_test(chrome_bin: str):
         dnrCalls: 0,
         subscribeRequests: [],
         forceSubscribeHtmlFailure: false,
+        subscribeDelayMs: 0,
         mockLargeBatch: false
       };
 
@@ -286,6 +303,9 @@ def run_e2e_grid_test(chrome_bin: str):
         }
         if (url.includes("/api/subscribe")) {
           window.__e2e.subscribeRequests.push(opts.body);
+          if (window.__e2e.subscribeDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, window.__e2e.subscribeDelayMs));
+          }
           if (window.__e2e.forceSubscribeHtmlFailure) {
             return makeJsonRes("<html><body>Blocked</body></html>", 200, "text/html");
           }
@@ -410,7 +430,45 @@ def run_e2e_grid_test(chrome_bin: str):
         await waitFor(() => document.querySelectorAll(".sub-card").length === 85, "batched 85 cards");
         assert(document.getElementById("count-all").textContent === "85", "count updated to 85");
 
-        out.textContent = "E2E_GRID_TESTS_PASSED (9 integration checks)";
+        // 10. Search clear cancels pending 80ms debounce timer
+        const searchInput = document.getElementById("search-input");
+        searchInput.value = "zzzzz_no_match";
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        document.getElementById("search-clear").click();
+        await sleep(120);
+        assert(searchInput.value === "", "search input remains empty after debounce window");
+        assert(document.querySelectorAll(".sub-card").length === 85, "all 85 cards remain visible after clearing search");
+
+        // 11. Re-render during in-flight failed unsubscribe restores live card's button
+        window.__e2e.forceSubscribeHtmlFailure = true;
+        window.__e2e.subscribeDelayMs = 120;
+        const targetFullname = "t5_b0";
+        const initialTargetCard = document.querySelector(`[data-fullname="${targetFullname}"]`);
+        initialTargetCard.querySelector(".btn-unsub").click();
+        // Trigger sort change while unsubscribe is in flight to rebuild DOM nodes
+        const sortEl = document.getElementById("sort-select");
+        sortEl.value = "name-desc";
+        sortEl.dispatchEvent(new Event("change", { bubbles: true }));
+        await waitFor(() => document.querySelector('.toast[role="alert"]'), "error toast after re-render");
+        window.__e2e.forceSubscribeHtmlFailure = false;
+        window.__e2e.subscribeDelayMs = 0;
+        const liveTargetBtn = document.querySelector(`[data-fullname="${targetFullname}"] .btn-unsub`);
+        assert(liveTargetBtn && liveTargetBtn.disabled === false, "live button re-enabled after re-render failure");
+        assert(liveTargetBtn.textContent.trim() === "Unsubscribe", "live button label restored to Unsubscribe");
+
+        // 12. Toast stacking cap (<= 4 visible toasts)
+        window.__e2e.forceSubscribeHtmlFailure = true;
+        for (let i = 1; i <= 6; i += 1) {
+          const btn = document.querySelector(`[data-fullname="t5_b${i}"] .btn-unsub`);
+          btn.click();
+        }
+        await waitFor(() => document.querySelectorAll(".toast").length >= 4, "toasts appeared");
+        await sleep(60);
+        window.__e2e.forceSubscribeHtmlFailure = false;
+        const toastCount = document.getElementById("toast-region").children.length;
+        assert(toastCount <= 4, `expected <= 4 visible toasts, got ${toastCount}`);
+
+        out.textContent = "E2E_GRID_TESTS_PASSED (12 integration checks)";
       } catch (err) {
         out.textContent = "E2E_GRID_TESTS_FAILED: " + (err?.stack || err);
       }

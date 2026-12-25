@@ -10,6 +10,17 @@ async function syncHeaderRulesSafely() {
   }
 }
 
+let openingPromise = null;
+
+function isMatchingGridDocumentUrl(documentUrl, gridUrl) {
+  return (
+    typeof documentUrl === "string" &&
+    (documentUrl === gridUrl ||
+      documentUrl.startsWith(`${gridUrl}?`) ||
+      documentUrl.startsWith(`${gridUrl}#`))
+  );
+}
+
 /**
  * Find an already-open SubGrid tab without requiring the broad "tabs" permission.
  * Uses Manifest V3 chrome.runtime.getContexts (Chrome 116+) with a fallback to tabs.query.
@@ -22,8 +33,7 @@ async function findExistingGridTab(gridUrl) {
       });
       const match = contexts.find(
         (ctx) =>
-          typeof ctx.documentUrl === "string" &&
-          ctx.documentUrl.startsWith(gridUrl) &&
+          isMatchingGridDocumentUrl(ctx.documentUrl, gridUrl) &&
           typeof ctx.tabId === "number" &&
           ctx.tabId >= 0
       );
@@ -58,25 +68,35 @@ async function findExistingGridTab(gridUrl) {
 }
 
 export async function openOrFocusGridPage() {
-  await syncHeaderRulesSafely();
-
-  const gridUrl = chrome.runtime.getURL(GRID_PAGE_PATH);
-  const existing = await findExistingGridTab(gridUrl);
-
-  if (existing) {
-    try {
-      await chrome.tabs.update(existing.tabId, { active: true });
-      if (existing.windowId !== undefined) {
-        await chrome.windows.update(existing.windowId, { focused: true });
-      }
-      return;
-    } catch (err) {
-      // Tab or window may have closed between lookup and focus; fall through to create.
-      console.warn("SubGrid: unable to focus existing tab, opening a new one.", err);
-    }
+  if (openingPromise) {
+    return openingPromise;
   }
 
-  await chrome.tabs.create({ url: gridUrl });
+  openingPromise = (async () => {
+    await syncHeaderRulesSafely();
+
+    const gridUrl = chrome.runtime.getURL(GRID_PAGE_PATH);
+    const existing = await findExistingGridTab(gridUrl);
+
+    if (existing) {
+      try {
+        await chrome.tabs.update(existing.tabId, { active: true });
+        if (existing.windowId !== undefined) {
+          await chrome.windows.update(existing.windowId, { focused: true });
+        }
+        return;
+      } catch (err) {
+        // Tab or window may have closed between lookup and focus; fall through to create.
+        console.warn("SubGrid: unable to focus existing tab, opening a new one.", err);
+      }
+    }
+
+    await chrome.tabs.create({ url: gridUrl });
+  })().finally(() => {
+    openingPromise = null;
+  });
+
+  return openingPromise;
 }
 
 // Register all MV3 event listeners synchronously at top level.

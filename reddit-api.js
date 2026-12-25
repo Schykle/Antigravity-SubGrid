@@ -25,7 +25,14 @@ const HTML_ENTITY_MAP = {
   "&quot;": '"',
   "&#39;": "'",
   "&#x27;": "'",
-  "&nbsp;": " "
+  "&nbsp;": " ",
+  "&rsquo;": "’",
+  "&lsquo;": "‘",
+  "&ldquo;": "“",
+  "&rdquo;": "”",
+  "&mdash;": "—",
+  "&ndash;": "–",
+  "&hellip;": "…"
 };
 
 const REDDIT_MEDIA_HOST_SUFFIXES = [
@@ -117,11 +124,30 @@ export function cleanImageUrl(rawUrl) {
 
 /**
  * Single-pass HTML entity decoder (immune to double-unescaping) + whitespace normalization.
+ * Decodes common named entities and safe Unicode scalar numeric character references.
  */
 export function cleanText(raw) {
   if (typeof raw !== "string") return "";
   return raw
-    .replace(/&(amp|lt|gt|quot|#39|#x27|nbsp);/gi, (match) => HTML_ENTITY_MAP[match.toLowerCase()] ?? match)
+    .replace(
+      /&(amp|lt|gt|quot|#39|#x27|nbsp|rsquo|lsquo|ldquo|rdquo|mdash|ndash|hellip);|&#(\d+);|&#x([0-9a-f]+);/gi,
+      (match, named, dec, hex) => {
+        if (named) {
+          return HTML_ENTITY_MAP[match.toLowerCase()] ?? match;
+        }
+        const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+        if (
+          Number.isFinite(cp) &&
+          cp >= 0x20 &&
+          cp <= 0x10ffff &&
+          !(cp >= 0xd800 && cp <= 0xdfff) &&
+          !(cp >= 0x7f && cp <= 0x9f)
+        ) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+    )
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -355,7 +381,9 @@ export function normalizeSubscriptionItem(child) {
   }
 
   shortName = shortName.trim() || extractNameFromPath(rawUrl);
-  if (!shortName) return null;
+  if (!shortName || shortName === "." || shortName === ".." || /[\\/]/.test(shortName)) {
+    return null;
+  }
 
   const prefixedName = isUser ? `u/${shortName}` : `r/${shortName}`;
   const infoUrl = isUser
@@ -440,12 +468,15 @@ export async function fetchSession(signal) {
 
       // If we got a valid modhash, return immediately; otherwise also check old.reddit.com.
       if (result.modhash) {
+        if (loggedInResult && !result.user.iconUrl && loggedInResult.user?.iconUrl) {
+          result.user.iconUrl = loggedInResult.user.iconUrl;
+        }
         return result;
       }
       loggedInResult = loggedInResult || result;
     } catch (err) {
       if (err?.name === "AbortError") throw err;
-      if (err instanceof RedditAuthError) {
+      if (err instanceof RedditAuthError || (err instanceof RedditApiError && err.status === 401)) {
         loggedOutResult = loggedOutResult || {
           loggedIn: false,
           user: null,
@@ -538,18 +569,36 @@ export async function fetchAllSubscriptions({ onProgress, preferredBase, signal 
     seenCursors.add(after);
     page += 1;
 
-    const url = `${activeBase}/subreddits/mine/subscriber.json?limit=${PAGE_LIMIT}&after=${encodeURIComponent(
-      after
-    )}&raw_json=1`;
+    const pageBases = [activeBase, ...orderedBases.filter((b) => b !== activeBase)];
+    let pageJson = null;
+    let pageError = null;
 
-    let pageJson;
-    try {
-      pageJson = await fetchJsonWithRetry(url, { signal }, 2);
-    } catch (err) {
-      if (err instanceof RedditApiError && err.status === 401) {
-        throw new RedditAuthError("Your Reddit session expired while loading subscriptions.");
+    for (const base of pageBases) {
+      const url = `${base}/subreddits/mine/subscriber.json?limit=${PAGE_LIMIT}&after=${encodeURIComponent(
+        after
+      )}&raw_json=1`;
+
+      try {
+        const candidate = await fetchJsonWithRetry(url, { signal }, 2);
+        if (!candidate?.data || !Array.isArray(candidate.data.children)) {
+          throw new RedditApiError("Unexpected subscription response format from Reddit.");
+        }
+        pageJson = candidate;
+        activeBase = base;
+        break;
+      } catch (err) {
+        if (err?.name === "AbortError" || err instanceof RedditAuthError) {
+          throw err;
+        }
+        if (err instanceof RedditApiError && err.status === 401) {
+          throw new RedditAuthError("Your Reddit session expired while loading subscriptions.");
+        }
+        pageError = err;
       }
-      throw err;
+    }
+
+    if (!pageJson) {
+      throw pageError || new RedditApiError("Failed to fetch subscriptions page from Reddit.");
     }
 
     ingestPage(pageJson, page);
@@ -568,8 +617,9 @@ export async function fetchAllSubscriptions({ onProgress, preferredBase, signal 
  * Subscribe / follow or unsubscribe / unfollow a subreddit or user profile (fullname t5_...).
  */
 export async function setSubscription({ fullname, subscribe, modhash, preferredBase, signal }) {
-  if (typeof fullname !== "string" || !fullname.trim()) {
-    throw new RedditApiError("Missing target fullname.");
+  const trimmedFullname = typeof fullname === "string" ? fullname.trim() : "";
+  if (!/^t5_[a-z0-9_-]+$/i.test(trimmedFullname)) {
+    throw new RedditApiError("Invalid target fullname.");
   }
 
   let currentModhash = typeof modhash === "string" ? modhash.trim() : "";
@@ -586,7 +636,7 @@ export async function setSubscription({ fullname, subscribe, modhash, preferredB
   const attemptPost = async (base, token) => {
     const body = new URLSearchParams();
     body.set("action", subscribe ? "sub" : "unsub");
-    body.set("sr", fullname.trim());
+    body.set("sr", trimmedFullname);
     body.set("api_type", "json");
     if (token) {
       body.set("uh", token);
@@ -683,12 +733,16 @@ export async function setSubscription({ fullname, subscribe, modhash, preferredB
 
   let lastError = null;
   let refreshedOnce = false;
+  let sawUserRequired = false;
 
   for (const base of orderedBases) {
     try {
       return await attemptPost(base, currentModhash);
     } catch (err) {
       if (err?.name === "AbortError" || err instanceof RedditAuthError) throw err;
+      if (err?.code === "USER_REQUIRED") {
+        sawUserRequired = true;
+      }
       lastError = err;
 
       const maybeStaleToken =
@@ -710,10 +764,17 @@ export async function setSubscription({ fullname, subscribe, modhash, preferredB
           if (refreshErr?.name === "AbortError" || refreshErr instanceof RedditAuthError) {
             throw refreshErr;
           }
+          if (refreshErr?.code === "USER_REQUIRED") {
+            sawUserRequired = true;
+          }
           lastError = refreshErr;
         }
       }
     }
+  }
+
+  if (sawUserRequired && lastError?.code === "USER_REQUIRED") {
+    throw new RedditAuthError("Your Reddit session expired. Please sign in again.");
   }
 
   throw lastError || new RedditApiError("Failed to update subscription on Reddit.");

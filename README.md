@@ -25,10 +25,10 @@
 ## Permissions & Security
 
 - `host_permissions: ["https://www.reddit.com/*", "https://old.reddit.com/*"]`: Strictly scoped to the two Reddit web origins SubGrid contacts for reading subscriptions (`/api/me.json`, `/subreddits/mine/subscriber.json`) and updating subscriptions (`/api/subscribe`) using your active Reddit cookies.
-- `declarativeNetRequestWithHostAccess` (registered dynamically in `dnr-rules.js`): Sets valid `Origin` and `Referer` headers strictly on `POST` requests to `https://www.reddit.com/api/subscribe` and `https://old.reddit.com/api/subscribe` initiated by this extension's own `chrome.runtime.id` (`initiatorDomains`), leaving all other tabs and third-party sites completely untouched.
+- `declarativeNetRequestWithHostAccess` (registered dynamically in `dnr-rules.js`): Sets valid `Origin` and `Referer` headers strictly on `POST` requests to `https://www.reddit.com/api/subscribe` and `https://old.reddit.com/api/subscribe` initiated by this extension's own `chrome.runtime.id` (`initiatorDomains`), leaving all other tabs and third-party sites completely untouched. Concurrent sync calls are coalesced and `updateDynamicRules` is skipped whenever existing rules already match.
 - `storage`: Saves your light/dark theme preference locally.
 - **No `"tabs"` permission required**: Uses Manifest V3 `chrome.runtime.getContexts()` to focus an already-open SubGrid tab without requesting broad tab-URL access.
-- **Hardened Extension CSP**: Explicitly restricts `script-src`, `object-src`, `base-uri`, `form-action`, and `frame-ancestors` in `manifest.json`.
+- **Hardened Extension CSP**: Explicitly restricts `default-src 'none'`, `script-src 'self'`, `style-src 'self'`, `img-src 'self' https:`, `connect-src https://www.reddit.com https://old.reddit.com`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, and `frame-ancestors 'none'` in `manifest.json`.
 
 ## Project Structure
 
